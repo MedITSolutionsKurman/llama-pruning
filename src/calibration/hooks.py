@@ -67,7 +67,7 @@ class CalibrationHooks:
                     ("up_proj", resolved.up_proj),
                     ("down_proj", resolved.down_proj),
                 ):
-                    self._init_proj_stat(layer_idx, key, mod.in_features)
+                    self._init_proj_stat(layer_idx, key, mod.in_features, mod.weight.device)
                     self._handles.append(
                         mod.register_forward_pre_hook(
                             self._make_pre_hook(layer_idx, (key,), is_down=(key == "down_proj"))
@@ -75,9 +75,9 @@ class CalibrationHooks:
                     )
             elif resolved.architecture == MLPArchitecture.GATED_FUSED:
                 assert resolved.gate_up_proj is not None
-                self._init_proj_stat(layer_idx, "gate_proj", resolved.gate_up_proj.in_features)
-                self._init_proj_stat(layer_idx, "up_proj", resolved.gate_up_proj.in_features)
-                self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features)
+                self._init_proj_stat(layer_idx, "gate_proj", resolved.gate_up_proj.in_features, resolved.gate_up_proj.weight.device)
+                self._init_proj_stat(layer_idx, "up_proj", resolved.gate_up_proj.in_features, resolved.gate_up_proj.weight.device)
+                self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features, resolved.down_proj.weight.device)
                 self._handles.append(
                     resolved.gate_up_proj.register_forward_pre_hook(
                         self._make_pre_hook(layer_idx, ("gate_proj", "up_proj"), is_down=False)
@@ -90,8 +90,8 @@ class CalibrationHooks:
                 )
             else:
                 assert resolved.up_proj is not None
-                self._init_proj_stat(layer_idx, "up_proj", resolved.up_proj.in_features)
-                self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features)
+                self._init_proj_stat(layer_idx, "up_proj", resolved.up_proj.in_features, resolved.up_proj.weight.device)
+                self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features, resolved.down_proj.weight.device)
                 self._handles.append(
                     resolved.up_proj.register_forward_pre_hook(
                         self._make_pre_hook(layer_idx, ("up_proj",), is_down=False)
@@ -113,13 +113,34 @@ class CalibrationHooks:
             if self.stop_after_layer is not None and layer_idx == self.stop_after_layer:
                 self._handles.append(layer.register_forward_hook(self._stop_hook))
 
-    def _init_proj_stat(self, layer_idx: int, proj_key: str, in_features: int) -> None:
+    def _init_proj_stat(
+        self,
+        layer_idx: int,
+        proj_key: str,
+        in_features: int,
+        proj_device: Optional[torch.device] = None,
+    ) -> None:
         gram = None
         act_grad = None
         if proj_key == "down_proj":
             if self.collect_gram:
+                gram_device: torch.device | str = "cpu"
+                # Keep Gram on GPU during single-layer sequential calibration to avoid
+                # transferring [I, I] across PCIe on every calibration batch (~10x faster).
+                if (
+                    self.layer_indices is not None
+                    and len(self.layer_indices) == 1
+                    and proj_device is not None
+                    and proj_device.type == "cuda"
+                ):
+                    try:
+                        free_bytes, _ = torch.cuda.mem_get_info(proj_device)
+                        if free_bytes > in_features * in_features * 4 * 3:
+                            gram_device = proj_device
+                    except Exception:
+                        pass
                 gram = torch.zeros(
-                    (in_features, in_features), dtype=torch.float32, device="cpu"
+                    (in_features, in_features), dtype=torch.float32, device=gram_device
                 )
             if self.collect_act_grads:
                 act_grad = torch.zeros(in_features, dtype=torch.float32, device="cpu")
@@ -160,8 +181,8 @@ class CalibrationHooks:
                     if is_down and self.collect_gram:
                         s_down = self.stats.layers[layer_idx]["down_proj"]
                         assert s_down.input_gram is not None
-                        gram_batch = (flat_f.t() @ flat_f).cpu()
-                        s_down.input_gram += gram_batch
+                        gram_batch = flat_f.t() @ flat_f
+                        s_down.input_gram += gram_batch.to(s_down.input_gram.device)
 
             if is_down and self.collect_act_grads and x.requires_grad:
                 mask_snapshot = self._current_mask
@@ -262,6 +283,11 @@ class CalibrationHooks:
 
     def remove(self) -> None:
         self.finalize_block_influence()
+        # Move any GPU-accumulated Gram matrices to CPU once on hook teardown.
+        for projs in self.stats.layers.values():
+            down = projs.get("down_proj")
+            if down is not None and down.input_gram is not None and down.input_gram.device.type != "cpu":
+                down.input_gram = down.input_gram.cpu()
         for h in self._handles:
             h.remove()
         self._handles.clear()

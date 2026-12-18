@@ -21,7 +21,6 @@ from src.method.scorers import (
     _normalized_weights,
     _rms_norm,
     register,
-    wanda,
 )
 from src.model.module_spec import ResolvedMLP
 
@@ -250,25 +249,17 @@ def sft_wanda(
     base_gate: Optional[torch.Tensor] = None,
     base_up: Optional[torch.Tensor] = None,
     base_down: Optional[torch.Tensor] = None,
-    sft_delta_beta: float = 0.2,
+    sft_delta_beta: float = 0.15,
     **_,
 ) -> torch.Tensor:
-    """Soft-OR hybrid of full 3-projection Wanda and functional SFT movement."""
+    """Soft-OR hybrid of exact post-SiLU SwiGLU output energy and functional SFT movement."""
     if stats is None or "down_proj" not in stats:
         raise ValueError("sft_wanda scorer requires calibration statistics")
     if base_up is None or base_down is None:
         raise ValueError("sft_wanda scorer requires --base_model_path")
 
     resolved = _ensure_resolved(mlp)
-    if "up_proj" in stats:
-        foundational = wanda(
-            resolved,
-            parameters=parameters,
-            weights_override=weights_override,
-            stats=stats,
-        )
-    else:
-        foundational = swiglu_output(resolved, stats=stats)
+    foundational = swiglu_output(resolved, stats=stats)
     sft_sig = _functional_sft_signal(
         resolved,
         stats=stats,

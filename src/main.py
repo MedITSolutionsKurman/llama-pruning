@@ -355,8 +355,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ridge_damping",
         type=float,
-        default=1e-2,
-        help="Relative Ridge damping factor scaled by mean diag(G_KK). (default: 1e-2)",
+        default=0.5,
+        help="Relative Ridge damping factor scaled by mean diag(G_KK). (default: 0.5)",
     )
     parser.add_argument(
         "--sequential_calibration",
@@ -367,8 +367,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--sft_delta_beta",
         type=float,
-        default=0.5,
-        help="Balance between foundational score (1-beta) and SFT-delta score (beta) in hybrid scorers. (default: 0.5)",
+        default=0.15,
+        help="Balance between foundational score (1-beta) and SFT-delta score (beta) in hybrid scorers. (default: 0.15)",
     )
 
     args = parser.parse_args()

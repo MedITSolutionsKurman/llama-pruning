@@ -66,13 +66,13 @@ class PruneConfig:
     base_model_path: Optional[str] = None
     # Closed-form Ridge compensation for down_proj using Gram matrix G = Z^T Z.
     use_ridge_reconstruction: bool = False
-    ridge_damping: float = 1e-2
+    ridge_damping: float = 0.5
     # Layer-by-layer sequential calibration so each layer calibrates on already
     # pruned upstream outputs and holds only one Gram matrix in memory at a time.
     sequential_calibration: bool = False
     # Balance between foundational score (1 - beta) and SFT-delta score (beta)
     # in hybrid scorers (sft_obs, sft_wanda, sft_delta_magnitude).
-    sft_delta_beta: float = 0.5
+    sft_delta_beta: float = 0.15
 
     def __post_init__(self):
         # Resolve aliases (mk, mka, mka2, mka2g, wd, tl, ...) to canonical names.
