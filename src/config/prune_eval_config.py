@@ -31,12 +31,17 @@ class PruneEvalConfig:
                         cache_dir=self.cache_dir,
                     )
                 except ValueError:
-                    # Fallback for train-only datasets: take the held-out tail slice
-                    # so it is strictly disjoint from train[:calibration_dataset_size].
-                    self.eval_dataset = load_dataset(
+                    # Fallback for train-only datasets: shuffle deterministically with
+                    # the same seed (42) and take the tail slice so it is balanced across
+                    # categories AND strictly disjoint from train[:calibration_dataset_size].
+                    full_ds = load_dataset(
                         self.eval_dataset,
-                        split=f"train[-{self.eval_dataset_size}:]",
+                        split="train",
                         cache_dir=self.cache_dir,
+                    ).shuffle(seed=42)
+                    n = min(self.eval_dataset_size, len(full_ds))
+                    self.eval_dataset = full_ds.select(
+                        range(len(full_ds) - n, len(full_ds))
                     )
 
             if (

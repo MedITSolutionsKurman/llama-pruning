@@ -558,10 +558,15 @@ def _build_calibration_dataloader(
 
     if config.calibration_dataset is not None:
         if isinstance(config.calibration_dataset, str):
-            src_dataset = load_dataset(
+            full_ds = load_dataset(
                 config.calibration_dataset,
-                split=f"train[:{n_samples}]",
+                split="train",
                 cache_dir=config.cache_dir,
+            )
+            # Shuffle before slicing so multi-category / file-ordered datasets
+            # yield a balanced calibration distribution instead of only the first category.
+            src_dataset = full_ds.shuffle(seed=config.seed).select(
+                range(min(n_samples, len(full_ds)))
             )
         else:
             src_dataset = config.calibration_dataset.select(
