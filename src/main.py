@@ -552,5 +552,6 @@ if __name__ == "__main__":
     logger.info(f"Saving the pruned model at {config.output}...")
     pruned_model = pruned_model.to(dtype)
     pruned_model.save_pretrained(config.output)
+    tokenizer.save_pretrained(config.output)
 
     logger.info(f"Model saved at {config.output}.")

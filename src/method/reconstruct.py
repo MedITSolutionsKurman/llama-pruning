@@ -40,6 +40,28 @@ def _damped_cholesky(matrix: torch.Tensor, base_damping: float) -> torch.Tensor:
     return torch.linalg.cholesky(matrix + max(diag_mean, 1.0) * eye)
 
 
+def _select_linalg_device(
+    preferred: torch.device,
+    matrix_n: int,
+    safety_multiplier: int = 6,
+) -> torch.device:
+    """Use GPU for Cholesky only if plenty of free VRAM exists; otherwise run on CPU.
+
+    Prevents CUDA OOM on 24GB GPUs when pruning large models (e.g. Qwen3.5-9B
+    with intermediate_size=12288 where a single fp32 Gram matrix is ~604 MB).
+    """
+    if preferred.type != "cuda" or not torch.cuda.is_available():
+        return torch.device("cpu")
+    bytes_needed = matrix_n * matrix_n * 4 * safety_multiplier
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info(preferred)
+        if free_bytes > bytes_needed:
+            return preferred
+    except Exception:
+        pass
+    return torch.device("cpu")
+
+
 def compute_obs_importance(
     down_weight: torch.Tensor,
     gram: torch.Tensor,
@@ -51,24 +73,34 @@ def compute_obs_importance(
     Returns a 1D float32 tensor of shape ``[intermediate_size]`` on ``down_weight.device``.
     Higher score = harder to reconstruct if pruned = keep.
     """
-    device = down_weight.device
-    w_col_sq = down_weight.float().pow(2).sum(dim=0)  # [I]
+    orig_device = down_weight.device
+    calc_device = _select_linalg_device(orig_device, gram.size(0))
+    w_col_sq = down_weight.detach().to(device=calc_device, dtype=torch.float32).pow(2).sum(dim=0)
 
-    g = gram.to(device=device, dtype=torch.float32)
+    g = gram.to(device=calc_device, dtype=torch.float32)
     diag = g.diagonal()
     if diag.max().item() <= eps:
-        # Degenerate calibration (all zeros) -> fall back to L2 weight magnitude.
-        return torch.sqrt(w_col_sq.clamp_min(0.0))
+        return torch.sqrt(w_col_sq.clamp_min(0.0)).to(orig_device)
 
     try:
         chol = _damped_cholesky(g, base_damping=damping)
         h_inv = torch.cholesky_inverse(chol)
         h_inv_diag = h_inv.diagonal().clamp_min(eps)
-        # Square root keeps scale comparable to L2 output-energy scores.
-        return torch.sqrt((w_col_sq / h_inv_diag).clamp_min(0.0))
+        scores = torch.sqrt((w_col_sq / h_inv_diag).clamp_min(0.0))
+        return scores.to(orig_device)
     except RuntimeError:
-        # Fallback to exact diagonal output energy ||z_k||_2 * ||w_k||_2.
-        return torch.sqrt((w_col_sq * diag.clamp_min(0.0)).clamp_min(0.0))
+        if calc_device.type == "cuda":
+            torch.cuda.empty_cache()
+            g_cpu = gram.to(device="cpu", dtype=torch.float32)
+            w_cpu = w_col_sq.cpu()
+            try:
+                chol = _damped_cholesky(g_cpu, base_damping=damping)
+                h_inv = torch.cholesky_inverse(chol)
+                h_inv_diag = h_inv.diagonal().clamp_min(eps)
+                return torch.sqrt((w_cpu / h_inv_diag).clamp_min(0.0)).to(orig_device)
+            except RuntimeError:
+                pass
+        return torch.sqrt((w_col_sq * diag.clamp_min(0.0)).clamp_min(0.0)).to(orig_device)
 
 
 def reconstruct_down_proj_ridge(
@@ -91,21 +123,22 @@ def reconstruct_down_proj_ridge(
         Compensated weight matrix of shape ``[H, k]`` on ``down_weight.device``.
     """
     orig_dtype = down_weight.dtype
-    device = down_weight.device
+    orig_device = down_weight.device
+    calc_device = _select_linalg_device(orig_device, gram.size(0))
 
-    keep_idx = keep_indices.to(device=device, dtype=torch.long)
-    rem_idx = remove_indices.to(device=device, dtype=torch.long)
+    keep_idx = keep_indices.to(device=calc_device, dtype=torch.long)
+    rem_idx = remove_indices.to(device=calc_device, dtype=torch.long)
 
-    w_f = down_weight.float()
+    w_f = down_weight.detach().to(device=calc_device, dtype=torch.float32)
     w_k = w_f[:, keep_idx]  # [H, k]
     if rem_idx.numel() == 0:
-        return w_k.to(dtype=orig_dtype)
+        return w_k.to(device=orig_device, dtype=orig_dtype)
 
     w_r = w_f[:, rem_idx]  # [H, r]
-    g = gram.to(device=device, dtype=torch.float32)
+    g = gram.to(device=calc_device, dtype=torch.float32)
 
     if g.diagonal().max().item() <= 1e-12:
-        return w_k.to(dtype=orig_dtype)
+        return w_k.to(device=orig_device, dtype=orig_dtype)
 
     g_kk = g.index_select(0, keep_idx).index_select(1, keep_idx)  # [k, k]
     g_kr = g.index_select(0, keep_idx).index_select(1, rem_idx)   # [k, r]
@@ -116,7 +149,7 @@ def reconstruct_down_proj_ridge(
     delta_w_k_t = torch.cholesky_solve(rhs, chol)  # [k, H]
     w_k_new = w_k + delta_w_k_t.t()  # [H, k]
 
-    return w_k_new.to(dtype=orig_dtype)
+    return w_k_new.to(device=orig_device, dtype=orig_dtype)
 
 
 def relative_layer_sft_shift(

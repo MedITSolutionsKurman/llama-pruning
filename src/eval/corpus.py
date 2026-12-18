@@ -228,6 +228,9 @@ class CorpusEvaluator:
                             last_hidden_norm=h_norm,
                         )
                     )
+                    if self.device == "cuda":
+                        del out, valid_logits, probs
+                        torch.cuda.empty_cache()
         finally:
             if was_training:
                 model.train(True)
@@ -318,6 +321,9 @@ class CorpusEvaluator:
                         )
                         cos_sum += float((p_norm * o_norm).sum(dim=-1).sum().item())
                         cos_tokens += n_tok
+                    if self.device == "cuda":
+                        del out, valid_logits
+                        torch.cuda.empty_cache()
         finally:
             if was_training:
                 pruned_model.train(True)

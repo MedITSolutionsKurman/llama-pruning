@@ -126,7 +126,7 @@ def stack_hidden_states(hidden_states: List[torch.Tensor]) -> torch.Tensor:
         padded_hidden_states.append(hs)
     
     try:
-        stacked_hidden_states = torch.stack(padded_hidden_states, dim=0)
+        stacked_hidden_states = torch.stack(padded_hidden_states, dim=0).cpu()
         logger.debug(f"Successfully stacked hidden states with shape: {stacked_hidden_states.shape}")
         return stacked_hidden_states
     except RuntimeError as e:
