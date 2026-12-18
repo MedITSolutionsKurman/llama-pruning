@@ -11,3 +11,5 @@ configs/*
 results/*
 AGENTS.md
 CLAUDE.md
+.history
+.claude
