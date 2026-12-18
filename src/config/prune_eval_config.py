@@ -24,22 +24,36 @@ class PruneEvalConfig:
 
         if self.eval_dataset is not None:
             if isinstance(self.eval_dataset, str):
-                self.eval_dataset = load_dataset(
-                    self.eval_dataset,
-                    split=f"test[:{self.eval_dataset_size}]",
-                    cache_dir=self.cache_dir,
-                )
+                try:
+                    self.eval_dataset = load_dataset(
+                        self.eval_dataset,
+                        split=f"test[:{self.eval_dataset_size}]",
+                        cache_dir=self.cache_dir,
+                    )
+                except ValueError:
+                    # Fallback for train-only datasets: take the held-out tail slice
+                    # so it is strictly disjoint from train[:calibration_dataset_size].
+                    self.eval_dataset = load_dataset(
+                        self.eval_dataset,
+                        split=f"train[-{self.eval_dataset_size}:]",
+                        cache_dir=self.cache_dir,
+                    )
 
             if (
                 self.apply_chat_template
                 and "conversations" not in self.eval_dataset.column_names
             ):
-                if (
+                if "messages" in self.eval_dataset.column_names:
+                    self.eval_dataset = self.eval_dataset.rename_column(
+                        "messages", "conversations"
+                    )
+                    self.eval_dataset = prepare_chat(self.eval_dataset)
+                elif (
                     "input" not in self.eval_dataset.column_names
                     and "output" not in self.eval_dataset.column_names
                 ):
                     raise ValueError(
-                        "eval_dataset must have 'conversations' or 'input' and 'output' columns if use_chat_template is True."
+                        "eval_dataset must have 'conversations', 'messages', or 'input'+'output' columns if apply_chat_template is True."
                     )
                 else:
                     self.eval_dataset = prepare_iio_chat(self.eval_dataset)
