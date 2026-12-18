@@ -73,6 +73,11 @@ class PruneConfig:
     # Balance between foundational score (1 - beta) and SFT-delta score (beta)
     # in hybrid scorers (sft_obs, sft_wanda, sft_delta_magnitude).
     sft_delta_beta: float = 0.15
+    # Hybrid depth pruning: number of decoder layers to drop before MLP width pruning.
+    prune_layers: int = 0
+    depth_prune_strategy: str = "greedy_loss"
+    protect_first_layers: int = 1
+    protect_last_layers: int = 1
 
     def __post_init__(self):
         # Resolve aliases (mk, mka, mka2, mka2g, wd, tl, ...) to canonical names.
@@ -91,19 +96,28 @@ class PruneConfig:
                     "train_dataset with `conversations` column is required for this method if use_chat_template is True. `text` column is required otherwise."
                 )
 
-        # Data-aware methods (or Ridge reconstruction) require a calibration_dataset
+        # Data-aware methods (or Ridge / depth pruning) require a calibration_dataset
         # or fall back to the training dataset.
-        if self.prune_method in METHODS_NEED_CALIBRATION or self.use_ridge_reconstruction:
+        if (
+            self.prune_method in METHODS_NEED_CALIBRATION
+            or self.use_ridge_reconstruction
+            or self.prune_layers > 0
+        ):
             has_calib = self.calibration_dataset is not None
             has_train = (
                 self.training is not None and self.training.train_dataset is not None
             )
             if not (has_calib or has_train):
                 raise ValueError(
-                    f"Pruning method '{self.prune_method}' (ridge={self.use_ridge_reconstruction}) "
-                    "requires a calibration_dataset (or a training dataset to reuse for calibration)."
+                    f"Pruning method '{self.prune_method}' (ridge={self.use_ridge_reconstruction}, "
+                    f"prune_layers={self.prune_layers}) requires a calibration_dataset "
+                    "(or a training dataset to reuse for calibration)."
                 )
 
+        if self.prune_layers < 0:
+            raise ValueError("prune_layers must be >= 0.")
+        if self.depth_prune_strategy not in {"greedy_loss", "greedy_kl", "iterative_bi", "bi"}:
+            raise ValueError(f"Unknown depth_prune_strategy: {self.depth_prune_strategy}")
         if self.ridge_damping <= 0:
             raise ValueError("ridge_damping must be greater than 0.")
         if not (0.0 <= self.sft_delta_beta <= 1.0):

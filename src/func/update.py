@@ -23,6 +23,7 @@ from config.prune_method import (
 from src.calibration.runner import run_calibration
 from src.calibration.stats import CalibrationStats
 from src.func.energy.analyze import analyze_layer_energy
+from src.method.depth_prune import prune_depth
 from src.method.mk_prune import prune_mlp
 from src.method.reconstruct import reconstruct_down_proj_ridge, relative_layer_sft_shift
 from src.method.scorers import get_scorer
@@ -140,9 +141,16 @@ def update_model(
             cache_dir=config.cache_dir,
         )
 
+    do_width_prune = config.prune_percent > 0.0 or config.target_size is not None
     need_calib = (
-        config.prune_method in METHODS_NEED_CALIBRATION
-        or config.use_ridge_reconstruction
+        (
+            do_width_prune
+            and (
+                config.prune_method in METHODS_NEED_CALIBRATION
+                or config.use_ridge_reconstruction
+            )
+        )
+        or config.prune_layers > 0
     )
     need_grads = config.prune_method in METHODS_NEED_GRADIENTS
     need_act_grads = config.prune_method in METHODS_NEED_ACT_GRADS
@@ -235,9 +243,42 @@ def update_model(
             )
         calib_loader = _build_calibration_dataloader(config, tokenizer)
 
+    # Optional depth pruning (runs BEFORE MLP width pruning so width calibration
+    # and Ridge reconstruction adapt directly to the shorter decoder stack).
+    if config.prune_layers > 0:
+        assert calib_loader is not None
+        dropped_orig = prune_depth(
+            model=model,
+            dataloader=calib_loader,
+            num_layers_to_prune=config.prune_layers,
+            device=config.device,
+            strategy=config.depth_prune_strategy,
+            protect_first=config.protect_first_layers,
+            protect_last=config.protect_last_layers,
+        )
+        logger.info(
+            f"Depth pruning dropped {len(dropped_orig)} layers (orig indices: {dropped_orig})."
+        )
+        # Re-resolve decoder layers and slice base weights to match remaining layers.
+        decoder = find_decoder(model)
+        decoder_layers = decoder.layers
+        decoder_norm = decoder.norm
+        if base_up_weights:
+            drop_set = set(dropped_orig)
+            base_gate_weights = [w for i, w in enumerate(base_gate_weights) if i not in drop_set]
+            base_up_weights = [w for i, w in enumerate(base_up_weights) if i not in drop_set]
+            base_down_weights = [w for i, w in enumerate(base_down_weights) if i not in drop_set]
+
     # Parallel calibration (all layers at once) unless sequential mode is active.
     calibration_stats: Optional[CalibrationStats] = None
-    if need_calib and not config.sequential_calibration:
+    if (
+        do_width_prune
+        and (
+            config.prune_method in METHODS_NEED_CALIBRATION
+            or config.use_ridge_reconstruction
+        )
+        and not config.sequential_calibration
+    ):
         assert calib_loader is not None
         calibration_stats = run_calibration(
             model=model,
@@ -293,7 +334,11 @@ def update_model(
     last_layer_pruned_sum: Optional[torch.Tensor] = None
     pre_energy_by_layer = []
 
-    for idx, layer in tqdm(enumerate(decoder_layers), total=len(decoder_layers)):
+    for idx, layer in tqdm(
+        enumerate(decoder_layers), total=len(decoder_layers), disable=(not do_width_prune)
+    ):
+        if not do_width_prune:
+            break
         resolved_mlp = resolver.resolve_mlp(layer)
         energy_info = analyze_layer_energy(resolved_mlp)
         pre_energy_by_layer.append(energy_info)

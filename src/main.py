@@ -370,6 +370,31 @@ if __name__ == "__main__":
         default=0.15,
         help="Balance between foundational score (1-beta) and SFT-delta score (beta) in hybrid scorers. (default: 0.15)",
     )
+    parser.add_argument(
+        "--prune_layers",
+        type=int,
+        default=0,
+        help="Number of decoder layers to drop (depth pruning) before MLP width pruning. (default: 0)",
+    )
+    parser.add_argument(
+        "--depth_prune_strategy",
+        type=str,
+        default="greedy_loss",
+        choices=["greedy_loss", "iterative_bi", "bi"],
+        help="Layer selection strategy for --prune_layers: greedy_loss, iterative_bi, or bi. (default: greedy_loss)",
+    )
+    parser.add_argument(
+        "--protect_first_layers",
+        type=int,
+        default=1,
+        help="Number of initial decoder layers protected from depth pruning. (default: 1)",
+    )
+    parser.add_argument(
+        "--protect_last_layers",
+        type=int,
+        default=1,
+        help="Number of final decoder layers protected from depth pruning. (default: 1)",
+    )
 
     args = parser.parse_args()
 
@@ -444,6 +469,10 @@ if __name__ == "__main__":
             ridge_damping=args.ridge_damping,
             sequential_calibration=args.sequential_calibration,
             sft_delta_beta=args.sft_delta_beta,
+            prune_layers=args.prune_layers,
+            depth_prune_strategy=args.depth_prune_strategy,
+            protect_first_layers=args.protect_first_layers,
+            protect_last_layers=args.protect_last_layers,
         )
     else:
         # Load the configuration from the file.
