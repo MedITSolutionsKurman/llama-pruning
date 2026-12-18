@@ -1,40 +1,37 @@
-from src.func.energy.calculate import calculate_weight_energy
-from torch import nn
-from typing import Dict, Optional
-import torch
+from typing import Dict, Optional, Union
 
-from src.model.module_spec import ModuleSpecResolver
+import torch
+from torch import nn
+
+from src.func.energy.calculate import calculate_weight_energy
+from src.model.module_spec import ModuleSpecResolver, ResolvedMLP
 
 
 def analyze_layer_energy(
-    mlp: nn.Module,
-    method: str = 'frobenius',
+    mlp: Union[ResolvedMLP, nn.Module, dict],
+    method: str = "frobenius",
     resolver: Optional[ModuleSpecResolver] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Calculate energy metrics for MLP layer.
-
-    Uses ModuleSpecResolver to find gate/up/down projections structurally
-    instead of hard-coding ``mlp.gate_proj``.
-    """
-    if isinstance(mlp, dict):
-        gate_proj = mlp["gate_proj"]
-        up_proj = mlp["up_proj"]
-        down_proj = mlp["down_proj"]
-    elif hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj"):
-        gate_proj = mlp.gate_proj
-        up_proj = mlp.up_proj
-        down_proj = mlp.down_proj
+    """Calculate energy metrics for any resolved or raw MLP layer."""
+    if isinstance(mlp, ResolvedMLP):
+        gate_w = mlp.get_gate_weight()
+        up_w = mlp.get_up_weight()
+        down_w = mlp.get_down_weight()
+    elif isinstance(mlp, dict):
+        gate_w = mlp["gate_proj"].weight if "gate_proj" in mlp else None
+        up_w = mlp["up_proj"].weight
+        down_w = mlp["down_proj"].weight
     else:
         r = resolver or ModuleSpecResolver()
-        projs = r.resolve_all(mlp)
-        gate_proj = projs["gate_proj"]
-        up_proj = projs["up_proj"]
-        down_proj = projs["down_proj"]
+        resolved = r.resolve_mlp(mlp)
+        gate_w = resolved.get_gate_weight()
+        up_w = resolved.get_up_weight()
+        down_w = resolved.get_down_weight()
 
     with torch.no_grad():
-        energies = {
-            "gate": calculate_weight_energy(gate_proj.weight, method=method),
-            "up": calculate_weight_energy(up_proj.weight, method=method),
-            "down": calculate_weight_energy(down_proj.weight, method=method),
-        }
+        energies: Dict[str, torch.Tensor] = {}
+        if gate_w is not None:
+            energies["gate"] = calculate_weight_energy(gate_w, method=method)
+        energies["up"] = calculate_weight_energy(up_w, method=method)
+        energies["down"] = calculate_weight_energy(down_w, method=method)
     return energies

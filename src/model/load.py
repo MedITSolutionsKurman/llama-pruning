@@ -3,7 +3,6 @@ from typing import Optional, Union
 from torch import dtype
 
 import torch
-import bitsandbytes as bnb
 from logging import getLogger
 
 logger = getLogger()

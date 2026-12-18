@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Union
 from config.prune_grid_search_config import PruneGridSearchConfig
 from config.prune_method import (
+    ALL_PRUNE_METHODS,
     PruneMethod,
     PRUNE_METHOD_ALIASES,
     METHODS_NEED_CALIBRATION,
@@ -29,7 +30,6 @@ class PruneConfig:
     output: str = "results/pruned_model"
     apply_chat_template: bool = False
     prompt: str = "What is the capital of France?"
-    apply_chat_template: bool = False
     max_new_tokens: int = 50
     prune_percent: float = 0.2
     prune_method: str = "mk_prune"
@@ -71,17 +71,7 @@ class PruneConfig:
             self.prune_method = PRUNE_METHOD_ALIASES[self.prune_method]
 
         # Validate against the known set of canonical method names.
-        known_methods = {
-            PruneMethod.MK_PRUNE,
-            PruneMethod.MK_PRUNE_ADJUSTED,
-            PruneMethod.MK_PRUNE_ADJUSTED_2,
-            PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS,
-            PruneMethod.MAGNITUDE_L2,
-            PruneMethod.WANDA,
-            PruneMethod.TAYLOR,
-            PruneMethod.WANDA_TAYLOR,
-        }
-        if self.prune_method not in known_methods:
+        if self.prune_method not in ALL_PRUNE_METHODS:
             raise ValueError(f"Unknown prune method: {self.prune_method}")
 
         # mka2g (legacy gradient method) still needs the training dataset for

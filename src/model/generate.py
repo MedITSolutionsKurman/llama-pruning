@@ -101,7 +101,9 @@ def stack_hidden_states(hidden_states: List[torch.Tensor]) -> torch.Tensor:
     """
 
     if hidden_states and isinstance(hidden_states[0], tuple):
-        hidden_states = [hs[0] for hs in hidden_states]
+        # Use the final transformer block's hidden state (index -1) rather than
+        # index 0 (raw input token embeddings, which are unaffected by MLP pruning).
+        hidden_states = [hs[-1] for hs in hidden_states]
 
     # Debug logging
     logger.debug("Hidden states shapes before stacking:")

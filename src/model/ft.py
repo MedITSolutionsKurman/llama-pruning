@@ -10,7 +10,11 @@ from tqdm import tqdm
 from typing import Optional, List
 
 import torch
-import bitsandbytes as bnb
+
+try:
+    import bitsandbytes as bnb
+except ImportError:
+    bnb = None
 
 logger = getLogger()
 
@@ -63,10 +67,19 @@ def train(
         for layer in decoder.layers:
             resolver.resolve_container(layer).requires_grad_(True)
 
-    optimizer = bnb.optim.AdamW8bit(
-        [p for p in model.parameters() if p.requires_grad], 
-        lr=LR,
-        weight_decay=WEIGHT_DECAY,)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    if bnb is not None and device == "cuda":
+        optimizer = bnb.optim.AdamW8bit(
+            trainable_params,
+            lr=LR,
+            weight_decay=WEIGHT_DECAY,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=LR,
+            weight_decay=WEIGHT_DECAY,
+        )
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=WARMUP_STEPS, num_training_steps=NUM_STEPS
     )
@@ -88,16 +101,24 @@ def train(
             attention_mask = batch["attention_mask"].squeeze(1).to(device)
             labels = input_ids.clone()
 
-            if generation_prompt is not None:
+            if generation_prompt is not None and len(generation_prompt) > 0:
                 labels = input_ids.clone()
-                for idx, token in enumerate(generation_prompt):
-                    labels[labels == token] = -100
-
-                # Get the first occurrence of -100 in each sequence
-                for idx in range(labels.size(0)):
-                    first_occurrence = (labels[idx] == -100).nonzero(as_tuple=True)[0]
-                    if len(first_occurrence) > 0:
-                        labels[idx, :first_occurrence[0]] = -100
+                gp = torch.tensor(generation_prompt, dtype=labels.dtype, device=labels.device)
+                gp_len = gp.numel()
+                for row_idx in range(labels.size(0)):
+                    seq = labels[row_idx]
+                    match_pos = -1
+                    # Find the last occurrence of the full contiguous generation_prompt subsequence.
+                    for pos in range(seq.numel() - gp_len, -1, -1):
+                        if torch.equal(seq[pos : pos + gp_len], gp):
+                            match_pos = pos + gp_len
+                            break
+                    if match_pos > 0:
+                        labels[row_idx, :match_pos] = -100
+                if attention_mask is not None:
+                    labels = labels.masked_fill(attention_mask == 0, -100)
+            elif attention_mask is not None:
+                labels = labels.masked_fill(attention_mask == 0, -100)
                 
 
             if device == "cuda":

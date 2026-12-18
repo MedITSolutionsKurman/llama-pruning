@@ -68,3 +68,12 @@ METHODS_NEED_BASE_MODEL = {
     PruneMethod.SFT_DELTA,
     PruneMethod.SFT_DELTA_MAGNITUDE,
 }
+
+# Canonical set of all supported pruning methods.
+ALL_PRUNE_METHODS = {
+    PruneMethod.MK_PRUNE,
+    PruneMethod.MK_PRUNE_ADJUSTED,
+    PruneMethod.MK_PRUNE_ADJUSTED_2,
+    PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS,
+    *METHODS_VIA_SCORERS,
+}
