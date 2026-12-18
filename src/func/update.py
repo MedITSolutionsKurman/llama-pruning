@@ -10,6 +10,7 @@ from tqdm import tqdm
 from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizer
 
 from config.prune_config import PruneConfig
+from config.prune_ft_method import KD_FT_METHODS
 from config.prune_method import (
     METHODS_NEED_ACT_GRADS,
     METHODS_NEED_BASE_MODEL,
@@ -26,6 +27,7 @@ from src.method.mk_prune import prune_mlp
 from src.method.reconstruct import reconstruct_down_proj_ridge, relative_layer_sft_shift
 from src.method.scorers import get_scorer
 from src.model.activation_hook import ActivationGradientHooks
+from src.model.distill import cache_teacher_logits, train_kd
 from src.model.ft import train
 from src.model.load import load_model
 from src.model.locate import (
@@ -206,6 +208,22 @@ def update_model(
             batch_size=config.training.train_batch_size,
             shuffle=False,
             collate_fn=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+        )
+
+    # Cache teacher logits BEFORE in-place pruning when Minitron KD recovery is enabled.
+    kd_teacher_cache = None
+    if (
+        config.training is not None
+        and config.training.train_epochs > 0
+        and config.training.method in KD_FT_METHODS
+        and tokens is not None
+    ):
+        kd_teacher_cache = cache_teacher_logits(
+            model=model,
+            dataloader=tokens,
+            device=config.device,
+            top_k=config.training.kd_top_k,
+            temperature=config.training.kd_temperature,
         )
 
     # Prepare calibration dataloader if needed.
@@ -493,13 +511,23 @@ def update_model(
             )
             generation_prompt = prompt_with[len(prompt_without) :]
 
-        model = train(
-            model,
-            tokens,
-            config.training,
-            device=config.device,
-            generation_prompt=generation_prompt,
-        )
+        if kd_teacher_cache is not None:
+            model = train_kd(
+                model,
+                tokens,
+                kd_teacher_cache,
+                config.training,
+                device=config.device,
+                generation_prompt=generation_prompt,
+            )
+        else:
+            model = train(
+                model,
+                tokens,
+                config.training,
+                device=config.device,
+                generation_prompt=generation_prompt,
+            )
 
         for layer_idx, layer in enumerate(decoder_layers):
             resolved_layer = resolver.resolve_mlp(layer)

@@ -16,6 +16,7 @@ from src.config.prune_ft_config import PruneFTConfig
 from src.config.prune_eval_config import PruneEvalConfig
 from src.config.prune_ft_method import PruneFTMethod
 from src.eval.simple import SimpleEvaluator
+from src.eval.corpus import CorpusEvaluator, build_eval_dataloader
 from argparse import ArgumentParser
 from logging import getLogger
 from datetime import datetime
@@ -176,7 +177,25 @@ if __name__ == "__main__":
         "--train_method",
         type=str,
         default=PruneFTMethod.MLP_ONLY,
-        help="Method to use for training. Currently, 'mlp_only', 'full' and 'layer_wise' are supported. (default: mlp_only)",
+        help="Method to use for training: 'mlp_only', 'full', 'kd_mlp_only', 'kd_full', or 'layer_wise'. (default: mlp_only)",
+    )
+    parser.add_argument(
+        "--kd_temperature",
+        type=float,
+        default=1.0,
+        help="Distillation temperature for kd_mlp_only / kd_full recovery. (default: 1.0)",
+    )
+    parser.add_argument(
+        "--kd_alpha",
+        type=float,
+        default=0.7,
+        help="Weight on forward-KL distillation loss vs CE loss (1.0 = pure KD). (default: 0.7)",
+    )
+    parser.add_argument(
+        "--kd_top_k",
+        type=int,
+        default=128,
+        help="Top-K teacher probabilities cached per token for KD recovery. (default: 128)",
     )
 
     parser.add_argument(
@@ -374,6 +393,9 @@ if __name__ == "__main__":
                 train_accumulation_steps=args.train_accumulation_steps,
                 train_warmup_steps=args.train_warmup_steps,
                 train_weight_decay=args.train_weight_decay,
+                kd_temperature=args.kd_temperature,
+                kd_alpha=args.kd_alpha,
+                kd_top_k=args.kd_top_k,
             )
 
         if args.eval_dataset is not None:
@@ -485,6 +507,12 @@ if __name__ == "__main__":
 
     simple_evaluator.generate(config.prompt)
 
+    corpus_evaluator = None
+    if config.eval is not None and config.eval.eval_dataset is not None:
+        eval_loader = build_eval_dataloader(config.eval, tokenizer)
+        corpus_evaluator = CorpusEvaluator(eval_loader, device=config.device)
+        corpus_evaluator.cache_original(model)
+
     parameters_before = count_parameters(model)
 
     # Prune the model.
@@ -506,6 +534,9 @@ if __name__ == "__main__":
     simple_evaluator.pruned_model = pruned_model
     simple_evaluator.generate(config.prompt, is_pruned=True)
     simple_evaluator.evaluate()
+
+    if corpus_evaluator is not None:
+        corpus_evaluator.evaluate_pruned(pruned_model)
 
     if config.print_summary:
         logger.info(f"Model summary after pruning:\n{pruned_model}")

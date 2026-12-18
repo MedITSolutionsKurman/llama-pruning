@@ -25,22 +25,36 @@ class PruneFTConfig:
     train_weight_decay: Optional[float] = 0.01
     train_save_steps: Optional[int] = 0
     train_checkpoint_dir: Optional[str] = None
+    # Minitron-style logit Knowledge Distillation hyperparameters.
+    kd_temperature: float = 1.0
+    kd_alpha: float = 0.7
+    kd_top_k: int = 128
 
-    
     def __post_init__(self):
-        if self.method not in PruneFTMethod.__dict__.values():
+        valid_methods = {
+            v for k, v in PruneFTMethod.__dict__.items() if not k.startswith("_")
+        }
+        if self.method not in valid_methods:
             raise ValueError(f"Invalid fine-tuning method: {self.method}")
+
+        if self.kd_temperature <= 0:
+            raise ValueError("kd_temperature must be greater than 0.")
+        if not (0.0 <= self.kd_alpha <= 1.0):
+            raise ValueError("kd_alpha must be between 0 and 1.")
+        if self.kd_top_k <= 0:
+            raise ValueError("kd_top_k must be greater than 0.")
 
         if self.train_dataset is not None and self.train_dataset_size is None:
             logger.warning("train_dataset_size is not set. Defaulting to 20.")
             self.train_dataset_size = 20
 
         if self.train_dataset is not None:
-            self.train_dataset = load_dataset(
-                self.train_dataset,
-                split=f"train[:{self.train_dataset_size}]",
-                cache_dir=self.cache_dir,
-            )
+            if isinstance(self.train_dataset, str):
+                self.train_dataset = load_dataset(
+                    self.train_dataset,
+                    split=f"train[:{self.train_dataset_size}]",
+                    cache_dir=self.cache_dir,
+                )
 
             if (
                 self.apply_chat_template

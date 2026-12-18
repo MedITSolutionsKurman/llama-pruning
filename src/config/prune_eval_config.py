@@ -23,11 +23,12 @@ class PruneEvalConfig:
             self.eval_dataset_size = 20
 
         if self.eval_dataset is not None:
-            self.eval_dataset = load_dataset(
-                self.eval_dataset,
-                split=f"test[:{self.eval_dataset_size}]",
-                cache_dir=self.cache_dir,
-            )
+            if isinstance(self.eval_dataset, str):
+                self.eval_dataset = load_dataset(
+                    self.eval_dataset,
+                    split=f"test[:{self.eval_dataset_size}]",
+                    cache_dir=self.cache_dir,
+                )
 
             if (
                 self.apply_chat_template
