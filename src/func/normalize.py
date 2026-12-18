@@ -35,9 +35,20 @@ def normalize_weight(
             dim=1,
         )
 
-    weight = (
-        weight + removed_part.view(*weight.size(), -1).sum(dim=-1)
-    ) * source.std() + source.mean()
+    # Aggregate the removed rows/cols along whichever axis differs from `weight`
+    # so the signal can broadcast back into the kept slots. The previous code
+    # used a `.view(*weight.size(), -1)` reshape that only happened to be valid
+    # when the removed_part had the same row count as the kept weight — a
+    # coincidence of an indexing bug elsewhere. Now we explicitly sum along
+    # the removed axis.
+    if removed_part.dim() == 2 and removed_part.size(0) != weight.size(0):
+        removed_signal = removed_part.sum(dim=0, keepdim=True)
+    elif removed_part.dim() == 2 and removed_part.size(1) != weight.size(1):
+        removed_signal = removed_part.sum(dim=1, keepdim=True)
+    else:
+        removed_signal = removed_part
+
+    weight = (weight + removed_signal) * source.std() + source.mean()
 
     weight = torch.clip(weight, min_, max_)
 

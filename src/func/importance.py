@@ -341,14 +341,11 @@ def get_adjusted_weight_importance_2(weight: torch.Tensor, parameters: Optional[
     # Compute L2 norm of each neuron's weights
     weight_norm = torch.norm(abs_weight, p=2, dim=1)  # Size [N]
 
-    # Activation stability score
-    activation_score = torch.zeros_like(weight_mean)
-    for i in range(abs_weight.size(0)):
-        # Calculate activation pattern stability
-        row = abs_weight[i]
-        patterns = (row > weight_mean[i]).to(weight.dtype)
-        stability = patterns.mean()
-        activation_score[i] = stability
+    # Activation stability score (vectorized): fraction of entries in each
+    # row that exceed that row's mean.
+    activation_score = (
+        (abs_weight > weight_mean.unsqueeze(1)).to(weight.dtype).mean(dim=1)
+    )
 
     # Feature diversity through correlation
     # Normalize weights
@@ -432,18 +429,17 @@ def get_adjusted_weight_importance_2_with_gradients(
     weight_abs_mean = weight.mean(dim=dim)  # Size [N]
     weight_std = weight.std(dim=dim)  # Size [N]
     weight_norm = torch.norm(weight_abs, p=2, dim=dim)  # Size [N]
-    # weight_norm = torch.sqrt(
-    #         torch.max(weight, dim=dim).values.pow(2)
-    #         + torch.min(weight, dim=dim).values.pow(2)
-    #     )
 
-    # Activation stability score
-    activation_score = torch.zeros_like(weight_abs_mean)
-    for i in range(weight.size(0)):
-        row = weight_abs[i]
-        patterns = (row > weight_abs_mean[i]).to(weight.dtype)
-        stability = patterns.mean()
-        activation_score[i] = stability
+    # Activation stability score (vectorized): fraction of entries along `dim`
+    # that exceed the per-slice mean.
+    if dim == 1:
+        activation_score = (
+            (weight_abs > weight_abs_mean.unsqueeze(1)).to(weight.dtype).mean(dim=1)
+        )
+    else:
+        activation_score = (
+            (weight_abs > weight_abs_mean.unsqueeze(0)).to(weight.dtype).mean(dim=0)
+        )
 
     activation_importance, grad_importance = process_activations_and_gradients(
         activations, gradients, device=weight.device

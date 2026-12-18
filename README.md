@@ -71,12 +71,30 @@ It is recommended to store your configuration files in the `configs` directory f
 - `--prompt`: Prompt to generate the output (default: `What is the capital of France?`).
 - `--max_new_tokens`: Maximum number of tokens to generate (default: `50`).
 - `--target_size`: Target size for the MLPs intermediate layer. (`prune_percent` will be ignored).
-- `--prune_method`: Method to use for pruning. Currently, the following methods are supported:
+- `--prune_method`: Method to use for pruning. Supported methods:
+
+  Legacy (weight-only, no calibration needed):
   - "mk_prune" (alias: "mk")
   - "mk_prune_adjusted" (alias: "mka")
   - "mk_prune_adjusted_2" (alias: "mka2")
-  - "mk_prune_adjusted_2_with_gradients" (alias: "mka2g") (requires eval_dataset to compute gradients)
+  - "mk_prune_adjusted_2_with_gradients" (alias: "mka2g") — requires a training dataset (used as calibration corpus to compute activations and gradients)
+
+  Data-aware (routed through the scorer registry in `src/method/scorers.py`):
+  - "magnitude_l2" (alias: "mag") — per-neuron L2 norm of gate/up rows and matching down column. Calibration-free baseline.
+  - "wanda" (alias: "wd") — per-element importance `|W_ij| · ‖X_:,j‖₂` reduced per neuron. Forward-only calibration.
+  - "taylor" (alias: "tl") — first-order Taylor / Fisher importance `(W ⊙ ∂L/∂W)²` reduced per neuron. Forward+backward calibration.
+  - "wanda_taylor" (alias: "wt") — geometric-mean combination of Wanda and Taylor.
+
   (default: `mk_prune`)
+
+### Calibration data for data-aware methods
+
+`wanda`, `taylor`, and `wanda_taylor` need a small calibration corpus (a few dozen samples is usually enough). Pass it via `--calibration_dataset` (or `calibration_dataset:` in YAML). If unset, the pipeline falls back to `--train_dataset`. Related flags:
+
+- `--calibration_dataset`: HF dataset id used as the calibration corpus.
+- `--calibration_dataset_size`: Samples to draw (default: `64`).
+- `--calibration_max_length`: Max sequence length (default: `512`).
+- `--calibration_batch_size`: Batch size for the calibration pass (default: `1`).
 - `--use_normalized_weights`: Use normalized weights to calculate the final weights. (default: `False`)
 - `--use_layer_norm_tweaks`: Apply layer normalization changes to account for the impact of pruned neurons. (default: `False`)
 - `--layer_norm_scale`: Layer normalization scale. Only used if use_layer_norm_tweaks is True. (default: `4.0`)

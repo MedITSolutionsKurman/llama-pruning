@@ -1,7 +1,12 @@
 from dataclasses import dataclass, field
 from typing import Optional, List, Union
 from config.prune_grid_search_config import PruneGridSearchConfig
-from config.prune_method import PruneMethod
+from config.prune_method import (
+    PruneMethod,
+    PRUNE_METHOD_ALIASES,
+    METHODS_NEED_CALIBRATION,
+    METHODS_NEED_BASE_MODEL,
+)
 from dataset.map import map_iio, map_conversations
 from dataset.prepare import prepare_chat, prepare_iio_chat
 from datasets import load_dataset, Dataset
@@ -46,30 +51,71 @@ class PruneConfig:
     eval: Optional[PruneEvalConfig] = None
     parameters: Optional[MethodConfig] = None
     grid_search: Optional[PruneGridSearchConfig] = None
+    # Optional calibration dataset for data-aware scorers (wanda, taylor, ...).
+    # If left None and a data-aware method is selected, the training dataset
+    # is reused for calibration.
+    calibration_dataset: Optional[Union[str, Dataset]] = None
+    calibration_dataset_size: int = 64
+    calibration_max_length: int = 512
+    calibration_batch_size: int = 1
     load_in_4bit: bool = False
     load_in_8bit: bool = False
     seed: int = 42
+    # Path to the *base* (pre-SFT) model for sft_delta / sft_delta_magnitude.
+    # The current model_name is treated as the post-trained (final) model.
+    base_model_path: Optional[str] = None
 
     def __post_init__(self):
-        # Check if the prune method is valid.
-        if self.prune_method in ["mk", PruneMethod.MK_PRUNE]:
-            self.prune_method = PruneMethod.MK_PRUNE
-        elif self.prune_method in ["mka", PruneMethod.MK_PRUNE_ADJUSTED]:
-            self.prune_method = PruneMethod.MK_PRUNE_ADJUSTED
-        elif self.prune_method in ["mka2", PruneMethod.MK_PRUNE_ADJUSTED_2]:
-            self.prune_method = PruneMethod.MK_PRUNE_ADJUSTED_2
-        elif self.prune_method in [
-            "mka2g",
-            PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS,
-        ]:
-            self.prune_method = PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS
+        # Resolve aliases (mk, mka, mka2, mka2g, wd, tl, ...) to canonical names.
+        if self.prune_method in PRUNE_METHOD_ALIASES:
+            self.prune_method = PRUNE_METHOD_ALIASES[self.prune_method]
 
+        # Validate against the known set of canonical method names.
+        known_methods = {
+            PruneMethod.MK_PRUNE,
+            PruneMethod.MK_PRUNE_ADJUSTED,
+            PruneMethod.MK_PRUNE_ADJUSTED_2,
+            PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS,
+            PruneMethod.MAGNITUDE_L2,
+            PruneMethod.WANDA,
+            PruneMethod.TAYLOR,
+            PruneMethod.WANDA_TAYLOR,
+        }
+        if self.prune_method not in known_methods:
+            raise ValueError(f"Unknown prune method: {self.prune_method}")
+
+        # mka2g (legacy gradient method) still needs the training dataset for
+        # its activation/gradient capture.
+        if self.prune_method == PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS:
             if self.training is None or self.training.train_dataset is None:
                 raise ValueError(
                     "train_dataset with `conversations` column is required for this method if use_chat_template is True. `text` column is required otherwise."
                 )
-        else:
-            raise ValueError(f"Unknown prune method: {self.prune_method}")
+
+        # New data-aware methods require either a calibration_dataset or fall
+        # back to the training dataset.
+        if self.prune_method in METHODS_NEED_CALIBRATION:
+            has_calib = self.calibration_dataset is not None
+            has_train = (
+                self.training is not None and self.training.train_dataset is not None
+            )
+            if not (has_calib or has_train):
+                raise ValueError(
+                    f"Pruning method '{self.prune_method}' requires a "
+                    "calibration_dataset (or a training dataset to reuse for calibration)."
+                )
+
+        # SFT-delta methods require a base model path.
+        if self.prune_method in METHODS_NEED_BASE_MODEL:
+            if not self.base_model_path:
+                raise ValueError(
+                    f"Pruning method '{self.prune_method}' requires --base_model_path "
+                    "(the base / pre-SFT model to compute weight deltas against)."
+                )
+            if self.base_model_path == self.model_name:
+                raise ValueError(
+                    f"base_model_path must differ from model_name (the final / post-trained model)."
+                )
 
         # Validate parameters
         if self.use_layer_norm_tweaks and self.layer_norm_scale <= 0:
@@ -78,13 +124,8 @@ class PruneConfig:
         if self.gate_up_down_weight_weights is not None:
             if len(self.gate_up_down_weight_weights) != 3:
                 raise ValueError("gate_up_down_weight_weights must have 3 values.")
-            if any(
-                [
-                    weight < 0 or weight > 1.0
-                    for weight in self.gate_up_down_weight_weights
-                ]
-            ):
-                raise ValueError("gate_up_down_weight_weights must be between 0 and 1")
+            if any(w < 0 for w in self.gate_up_down_weight_weights):
+                raise ValueError("gate_up_down_weight_weights must be non-negative")
 
         if self.target_size is not None:
             if self.target_size <= 0:

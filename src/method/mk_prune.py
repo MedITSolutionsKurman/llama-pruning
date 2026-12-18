@@ -11,10 +11,11 @@ from src.func.importance import (
     get_adjusted_importance_2_with_gradients,
 )
 
-from method.mkp.adjusted import get_importance as get_adjusted_importance
+from src.method.mkp.adjusted import get_importance as get_adjusted_importance
 from src.func.normalize import normalize_weight
 from src.config.prune_method import PruneMethod
 from src.config.method_config import MethodConfig
+from src.model.module_spec import ModuleSpecResolver
 
 # Methods to prune the model using Pere Martra's method with Mariusz Kurman's modification.
 
@@ -30,10 +31,11 @@ def prune_neuron_pairs(
     device: str = "cuda",
     use_full_precision: bool = False,
     target_size: Optional[int] = None,
-    gate_up_down_t_weight_weights: Optional[list] = [1.0, 1.0],
+    gate_up_down_t_weight_weights: Optional[list] = (1.0, 1.0, 1.0),
     activations: Optional[np.ndarray] = None,
     gradients: Optional[np.ndarray] = None,
     parameters: Optional[MethodConfig] = None,
+    precomputed_importance: Optional[torch.Tensor] = None,
 ) -> tuple[nn.Linear, nn.Linear, nn.Linear, int]:
     """
     Reduces the dimensions of the **gate_proj**,**up_proj**, **down_proj**
@@ -56,25 +58,46 @@ def prune_neuron_pairs(
     - k: New intermediate size.
 
     """
-    # Extract the weights from the MLP layers
-    #  these weights are used to calculate each neuron's
-    #  importance score in the next step.
+    # Extract the weights from the MLP layers.
+    # `mlp` can be:
+    #   - an nn.Module that IS the MLP container (has gate_proj/up_proj/down_proj directly)
+    #   - an nn.Module that CONTAINS the MLP (e.g. a decoder layer with .mlp submodule)
+    #   - a dict {"gate_proj": nn.Linear, "up_proj": nn.Linear, "down_proj": nn.Linear}
+
+    if isinstance(mlp, dict):
+        gate_proj = mlp["gate_proj"]
+        up_proj = mlp["up_proj"]
+        down_proj = mlp["down_proj"]
+    elif hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj"):
+        # mlp is already the MLP container — use attributes directly
+        gate_proj = mlp.gate_proj
+        up_proj = mlp.up_proj
+        down_proj = mlp.down_proj
+    else:
+        # mlp is a decoder layer — resolve structurally
+        resolver = ModuleSpecResolver()
+        projs = resolver.resolve_all(mlp)
+        gate_proj = projs["gate_proj"]
+        up_proj = projs["up_proj"]
+        down_proj = projs["down_proj"]
 
     if use_full_precision:
-        gate_weight = mlp.gate_proj.weight.data.float()
-        up_weight = mlp.up_proj.weight.data.float()
-        down_weight = mlp.down_proj.weight.float()
+        gate_weight = gate_proj.weight.data.float()
+        up_weight = up_proj.weight.data.float()
+        down_weight = down_proj.weight.float()
     else:
-        gate_weight = mlp.gate_proj.weight.data
-        up_weight = mlp.up_proj.weight.data
-        down_weight = mlp.down_proj.weight
+        gate_weight = gate_proj.weight.data
+        up_weight = up_proj.weight.data
+        down_weight = down_proj.weight
 
-    original_dtype = mlp.gate_proj.weight.data.dtype
+    original_dtype = gate_proj.weight.data.dtype
 
     # Compute importance stores. Neurons with higher importance scores
     # are considered more important and less likely to be pruned.
 
-    if prune_method == PruneMethod.MK_PRUNE:
+    if precomputed_importance is not None:
+        importance_scores = precomputed_importance.to(gate_weight.device)
+    elif prune_method == PruneMethod.MK_PRUNE:
         importance_scores = get_importance(
             gate_weight,
             up_weight,
@@ -145,10 +168,20 @@ def prune_neuron_pairs(
     _, indices_to_keep = torch.topk(importance_scores, k, largest=True, sorted=True)
     indices_to_keep = indices_to_keep.sort().values
 
+    # Build a boolean keep/remove mask over the intermediate dim. The previous
+    # code used `~indices_to_keep` which is a bitwise-NOT over integer indices,
+    # not a logical complement — it indexed into negative positions and
+    # produced incorrect (or out-of-bounds) "removed" rows for normalization.
+    keep_mask = torch.zeros(
+        original_intermediate_size, dtype=torch.bool, device=indices_to_keep.device
+    )
+    keep_mask[indices_to_keep] = True
+    removed_mask = ~keep_mask
+
     # create the new layers
-    new_gate_proj = nn.Linear(mlp.gate_proj.in_features, k, bias=False).to(device)
-    new_up_proj = nn.Linear(mlp.up_proj.in_features, k, bias=False).to(device)
-    new_down_proj = nn.Linear(k, mlp.down_proj.out_features, bias=False).to(device)
+    new_gate_proj = nn.Linear(gate_proj.in_features, k, bias=False).to(device)
+    new_up_proj = nn.Linear(up_proj.in_features, k, bias=False).to(device)
+    new_down_proj = nn.Linear(k, down_proj.out_features, bias=False).to(device)
 
     # copy weights to the new layers.
     new_gate_proj.weight.data = torch.clone(gate_weight[indices_to_keep, :])
@@ -158,18 +191,18 @@ def prune_neuron_pairs(
     if use_normalized_weights:
         new_gate_proj.weight.data = normalize_weight(
             new_gate_proj.weight.data,
-            mlp.gate_proj.weight.data[~indices_to_keep, :],
-            mlp.gate_proj.weight.data,
+            gate_proj.weight.data[removed_mask, :],
+            gate_proj.weight.data,
         )
         new_up_proj.weight.data = normalize_weight(
             new_up_proj.weight.data,
-            mlp.up_proj.weight.data[~indices_to_keep, :],
-            mlp.up_proj.weight.data,
+            up_proj.weight.data[removed_mask, :],
+            up_proj.weight.data,
         )
         new_down_proj.weight.data = normalize_weight(
             new_down_proj.weight.data,
-            mlp.down_proj.weight.data[:, ~indices_to_keep],
-            mlp.down_proj.weight.data,
+            down_proj.weight.data[:, removed_mask],
+            down_proj.weight.data,
         )
 
     return (

@@ -99,7 +99,39 @@ if __name__ == "__main__":
         "--prune_method",
         type=str,
         default="mk_prune",
-        help='Method to use for pruning. Currently, only "mk_prune" (alias: "mk"), "mk_prune_adjusted" (alias: "mka"), "mk_prune_adjusted_2" (alias: "mka2") and "mk_prune_adjusted_2_with_gradients" (alias: "mka2g") are supported. (default: mk_prune)',
+        help=(
+            'Pruning method. Legacy: "mk_prune" (mk), "mk_prune_adjusted" (mka), '
+            '"mk_prune_adjusted_2" (mka2), "mk_prune_adjusted_2_with_gradients" (mka2g). '
+            'Data-aware: "magnitude_l2" (mag), "wanda" (wd), "taylor" (tl), '
+            '"wanda_taylor" (wt). Wanda/Taylor require a calibration dataset. '
+            '(default: mk_prune)'
+        ),
+    )
+
+    parser.add_argument(
+        "--calibration_dataset",
+        type=str,
+        default=None,
+        help="Hugging Face dataset used as the calibration corpus for "
+             "data-aware methods (wanda/taylor). Falls back to --train_dataset if unset.",
+    )
+    parser.add_argument(
+        "--calibration_dataset_size",
+        type=int,
+        default=64,
+        help="Number of samples drawn from the calibration dataset. (default: 64)",
+    )
+    parser.add_argument(
+        "--calibration_max_length",
+        type=int,
+        default=512,
+        help="Maximum sequence length for calibration. (default: 512)",
+    )
+    parser.add_argument(
+        "--calibration_batch_size",
+        type=int,
+        default=1,
+        help="Batch size for calibration. (default: 1)",
     )
 
     parser.add_argument(
@@ -285,6 +317,15 @@ if __name__ == "__main__":
         help="Random seed for reproducibility.",
     )
 
+    parser.add_argument(
+        "--base_model_path",
+        type=str,
+        default=None,
+        help="Path or HF id of the *base* (pre-SFT) model for sft_delta / "
+             "sft_delta_magnitude pruning methods. The --model_name is the "
+             "post-trained (final) model.",
+    )
+
     args = parser.parse_args()
 
     # Load the configuration.
@@ -293,11 +334,11 @@ if __name__ == "__main__":
         config_eval = None
 
         # Load the configuration from the arguments. Filter out unexpected arguments.
-        if args.train_num_epochs > 0 or args.train_dataset is not None:
+        if args.train_epochs > 0 or args.train_dataset is not None:
             config_ft = PruneFTConfig(
                 method=args.train_method,
                 apply_chat_template=args.apply_chat_template,
-                cache_dir=args.cache,
+                cache_dir=args.cache_dir,
                 train_dataset=args.train_dataset,
                 train_dataset_size=args.train_dataset_size,
                 train_max_length=args.train_max_length,
@@ -312,7 +353,7 @@ if __name__ == "__main__":
         if args.eval_dataset is not None:
             config_eval = PruneEvalConfig(
                 apply_chat_template=args.apply_chat_template,
-                cache_dir=args.cache,
+                cache_dir=args.cache_dir,
                 eval_dataset=args.eval_dataset,
                 eval_dataset_size=args.eval_dataset_size,
                 eval_max_length=args.eval_max_length,
@@ -340,12 +381,17 @@ if __name__ == "__main__":
             gate_up_down_weight_weights=args.gate_up_down_weight_weights,
             training=config_ft,
             eval=config_eval,
+            calibration_dataset=args.calibration_dataset,
+            calibration_dataset_size=args.calibration_dataset_size,
+            calibration_max_length=args.calibration_max_length,
+            calibration_batch_size=args.calibration_batch_size,
             quiet=args.quiet,
             log_dir=args.log_dir,
             stop_logging=args.stop_logging,
             load_in_4bit=args.load_in_4bit,
             load_in_8bit=args.load_in_8bit,
             seed=args.seed,
+            base_model_path=args.base_model_path,
         )
     else:
         # Load the configuration from the file.

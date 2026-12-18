@@ -1,14 +1,22 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
+
 import torch.nn as nn
 import torch
 
+from src.model.module_spec import ModuleSpecResolver
+
+
+# Canonical projection keys.
+_PROJ_KEYS = ("gate_proj", "up_proj", "down_proj")
+
 
 class ActivationGradientHooks:
-    def __init__(self, max_stored: int = 1000):
+    def __init__(self, max_stored: int = 1000, resolver: Optional[ModuleSpecResolver] = None):
         self.activations = {}
         self.gradients = {}
         self.handles = []
         self.max_stored = max_stored
+        self.resolver = resolver or ModuleSpecResolver()
 
     def hook_fn(self, name):
         def hook(module, input, output):
@@ -16,80 +24,52 @@ class ActivationGradientHooks:
                 output = output[0]
             if name not in self.activations:
                 self.activations[name] = torch.zeros(output.shape[1:]).detach().cpu().float().numpy()
-            # if len(self.activations[name]) >= self.max_stored:
-            #     self.activations[name].pop(0)
-
-            # Get activations from gate_proj output (should be before activation)
-
-            # Store the full tensor shape
             self.activations[name] += output.detach().mean(dim=0).cpu().float().numpy()
-
         return hook
 
     def backward_hook_fn(self, name):
         def hook(module, grad_input, grad_output):
             grad = grad_output[0] if isinstance(grad_output, tuple) else grad_output
-
             if name not in self.gradients:
                 self.gradients[name] = torch.zeros(grad.shape[1:]).detach().cpu().float().numpy()
-            # if len(self.gradients[name]) >= self.max_stored:
-            #     self.gradients[name].pop(0)
-
-            # Get gradient of gate_proj output
-
-            # Store the full tensor shape
             self.gradients[name] += grad.detach().mean(dim=0).cpu().float().numpy()
-
         return hook
 
     def register_hooks(self, model):
-        """Register hooks for each MLP layer in the model."""
-        for i, layer in enumerate(model.model.layers):
+        """Register hooks for each MLP layer in the model.
+
+        Uses ModuleSpecResolver to find gate/up/down projections structurally
+        instead of hard-coding ``layer.mlp.gate_proj``.
+        """
+        from src.model.locate import find_decoder
+        decoder = find_decoder(model)
+        if decoder.mlp_spec:
+            self.resolver = ModuleSpecResolver(decoder.mlp_spec)
+        for i, layer in enumerate(decoder.layers):
             name = f"layer_{i}"
-            # Register hook on gate_proj specifically
-            handle_forward = layer.mlp.gate_proj.register_forward_hook(
-                self.hook_fn(name + '.gate_proj')
-            )
-            handle_backward = layer.mlp.gate_proj.register_full_backward_hook(
-                self.backward_hook_fn(name + '.gate_proj')
-            )
-            self.handles.append(handle_forward)
-            self.handles.append(handle_backward)
-
-            # Register hook on up_proj specifically
-            handle_forward = layer.mlp.up_proj.register_forward_hook(
-                self.hook_fn(name + '.up_proj')
-            )
-            handle_backward = layer.mlp.up_proj.register_full_backward_hook(
-                self.backward_hook_fn(name + '.up_proj')
-            )
-
-            self.handles.append(handle_forward)
-            self.handles.append(handle_backward)
-
-            # Register hook on down_proj specifically
-            handle_forward = layer.mlp.down_proj.register_forward_hook(
-                self.hook_fn(name + '.down_proj')
-            )
-            handle_backward = layer.mlp.down_proj.register_full_backward_hook(
-                self.backward_hook_fn(name + '.down_proj')
-            )
-            self.handles.append(handle_forward)
-            self.handles.append(handle_backward)
+            projs = self.resolver.resolve_all(layer)
+            for proj_key in _PROJ_KEYS:
+                proj = projs[proj_key]
+                handle_forward = proj.register_forward_hook(
+                    self.hook_fn(name + '.' + proj_key)
+                )
+                handle_backward = proj.register_full_backward_hook(
+                    self.backward_hook_fn(name + '.' + proj_key)
+                )
+                self.handles.append(handle_forward)
+                self.handles.append(handle_backward)
 
     def get_layer_statistics(
         self, layer_name: str
     ) -> tuple[List[torch.Tensor], List[torch.Tensor]]:
         """Get activation and gradient statistics for a specific layer."""
         return (
-            [self.activations.get(layer_name + x, torch.zeros(1)) for x in ['.gate_proj', '.up_proj', '.down_proj']],
-            [self.gradients.get(layer_name + x, torch.zeros(1)) for x in ['.gate_proj', '.up_proj', '.down_proj']],
+            [self.activations.get(layer_name + '.' + k, torch.zeros(1)) for k in _PROJ_KEYS],
+            [self.gradients.get(layer_name + '.' + k, torch.zeros(1)) for k in _PROJ_KEYS],
         )
 
     def remove_hooks(self):
         """Remove all hooks and clear stored activations/gradients."""
-        """Before removing the hooks, move them to CPU to avoid CUDA errors."""
-
         for handle in self.handles:
             handle.remove()
         self.handles.clear()

@@ -8,3 +8,5 @@ prune*/
 logs/*
 configs/*
 results/*
+AGENTS.md
+CLAUDE.md

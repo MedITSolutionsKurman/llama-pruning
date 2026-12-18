@@ -3,6 +3,8 @@ from torch.utils.data import DataLoader
 from src.config.prune_config import PruneConfig
 from src.config.prune_ft_config import PruneFTConfig
 from src.config.prune_ft_method import PruneFTMethod
+from src.model.locate import find_decoder
+from src.model.module_spec import ModuleSpecResolver
 from logging import getLogger
 from tqdm import tqdm
 from typing import Optional, List
@@ -46,16 +48,20 @@ def train(
     if config.method == PruneFTMethod.MLP_ONLY:
         model.requires_grad_(False)
 
-        for layer in model.model.layers:
-            layer.mlp.requires_grad_(True)
+        decoder = find_decoder(model)
+        resolver = ModuleSpecResolver(decoder.mlp_spec) if decoder.mlp_spec else ModuleSpecResolver()
+        for layer in decoder.layers:
+            resolver.resolve_container(layer).requires_grad_(True)
     elif config.method == PruneFTMethod.FULL:
         model.requires_grad_(True)
     else:
         logger.warning(f"{config.method} is not supported yet. Falling back to {PruneFTMethod.MLP_ONLY}.")
         model.requires_grad_(False)
 
-        for layer in model.model.layers:
-            layer.mlp.requires_grad_(True)
+        decoder = find_decoder(model)
+        resolver = ModuleSpecResolver(decoder.mlp_spec) if decoder.mlp_spec else ModuleSpecResolver()
+        for layer in decoder.layers:
+            resolver.resolve_container(layer).requires_grad_(True)
 
     optimizer = bnb.optim.AdamW8bit(
         [p for p in model.parameters() if p.requires_grad], 

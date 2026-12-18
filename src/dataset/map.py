@@ -29,6 +29,14 @@ def map_conversations(examples: List[dict]) -> List[dict]:
 
         examples[idx] = {"role": example["role"], "content": example["content"]}
 
+        if 'thinking' in example:
+            examples[idx]['reasoning_content'] = example['thinking']
+
+        if 'reasoning' in example:
+            examples[idx]['reasoning_content'] = example['reasoning']
+        
+        if 'reasoning_content' in example:
+            examples[idx]['reasoning_content'] = example['reasoning_content']
     return examples
 
 
