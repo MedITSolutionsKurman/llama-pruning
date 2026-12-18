@@ -299,8 +299,14 @@ def sft_delta_magnitude(
     base_gate: Optional[torch.Tensor] = None,
     base_up: Optional[torch.Tensor] = None,
     base_down: Optional[torch.Tensor] = None,
+    sft_delta_beta: float = 0.5,
     **_,
 ) -> torch.Tensor:
+    """Soft-OR union of SFT-delta and weight magnitude after RMS normalization.
+
+    Preserves BOTH strongly-changed SFT neurons and large unchanged foundational
+    neurons (unlike geometric mean, which zeroes out unchanged base neurons).
+    """
     delta_score = sft_delta(
         mlp,
         parameters=parameters,
@@ -312,4 +318,11 @@ def sft_delta_magnitude(
     mag_score = magnitude_l2(
         mlp, parameters=parameters, weights_override=weights_override
     )
-    return torch.sqrt(_rms_norm(delta_score) * _rms_norm(mag_score))
+    beta = float(max(0.0, min(1.0, sft_delta_beta)))
+    d_n = _rms_norm(delta_score)
+    m_n = _rms_norm(mag_score)
+    return torch.sqrt((1.0 - beta) * m_n.pow(2) + beta * d_n.pow(2))
+
+
+# Register advanced OBS / SwiGLU / activation-Taylor / SFT-hybrid scorers.
+import src.method.advanced_scorers  # noqa: E402, F401

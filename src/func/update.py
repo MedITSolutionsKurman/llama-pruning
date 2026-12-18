@@ -11,9 +11,11 @@ from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizer
 
 from config.prune_config import PruneConfig
 from config.prune_method import (
+    METHODS_NEED_ACT_GRADS,
     METHODS_NEED_BASE_MODEL,
     METHODS_NEED_CALIBRATION,
     METHODS_NEED_GRADIENTS,
+    METHODS_NEED_GRAM,
     METHODS_VIA_SCORERS,
     PruneMethod,
 )
@@ -21,6 +23,7 @@ from src.calibration.runner import run_calibration
 from src.calibration.stats import CalibrationStats
 from src.func.energy.analyze import analyze_layer_energy
 from src.method.mk_prune import prune_mlp
+from src.method.reconstruct import reconstruct_down_proj_ridge, relative_layer_sft_shift
 from src.method.scorers import get_scorer
 from src.model.activation_hook import ActivationGradientHooks
 from src.model.ft import train
@@ -90,6 +93,7 @@ def update_model(
     config: PruneConfig,
     tokenizer: Optional[PreTrainedTokenizer] = None,
     deepcopy_model: bool = False,
+    calibration_dataloader: Optional[DataLoader] = None,
 ) -> nn.Module:
     """Prune MLP neurons across all resolved decoder layers of ``model``."""
     if deepcopy_model:
@@ -107,8 +111,6 @@ def update_model(
             cache_dir=config.cache_dir,
         )[0]
 
-    # Locate the decoder stack first so base-model validation and calibration
-    # share the same discovered MLP specification.
     decoder = find_decoder(model)
     decoder_layers = decoder.layers
     decoder_norm = decoder.norm
@@ -136,13 +138,22 @@ def update_model(
             cache_dir=config.cache_dir,
         )
 
+    need_calib = (
+        config.prune_method in METHODS_NEED_CALIBRATION
+        or config.use_ridge_reconstruction
+    )
+    need_grads = config.prune_method in METHODS_NEED_GRADIENTS
+    need_act_grads = config.prune_method in METHODS_NEED_ACT_GRADS
+    need_gram = (
+        config.prune_method in METHODS_NEED_GRAM
+        or config.use_ridge_reconstruction
+    )
+
     logger.info(
-        f"Pruning model, using {config.prune_method} method, "
-        f"normalizing weights: {config.use_normalized_weights}, "
-        f"layer norm tweaks: {config.use_layer_norm_tweaks}, "
-        f"layer norm scale: {config.layer_norm_scale}, "
-        f"target size: {config.target_size}, "
-        f"gate_up_down_weight_weights: {config.gate_up_down_weight_weights}"
+        f"Pruning model: method={config.prune_method}, ridge={config.use_ridge_reconstruction}, "
+        f"sequential={config.sequential_calibration}, damping={config.ridge_damping}, "
+        f"sft_beta={config.sft_delta_beta}, norm_weights={config.use_normalized_weights}, "
+        f"ln_tweaks={config.use_layer_norm_tweaks}, target_size={config.target_size}"
     )
 
     tokens = None
@@ -197,19 +208,27 @@ def update_model(
             collate_fn=DataCollatorForLanguageModeling(tokenizer, mlm=False),
         )
 
-    # Calibration pass for data-aware scorers.
-    calibration_stats: Optional[CalibrationStats] = None
-    if config.prune_method in METHODS_NEED_CALIBRATION:
+    # Prepare calibration dataloader if needed.
+    calib_loader: Optional[DataLoader] = calibration_dataloader
+    if need_calib and calib_loader is None:
         if tokenizer is None:
             raise ValueError(
                 f"Tokenizer is required for calibration method '{config.prune_method}'."
             )
         calib_loader = _build_calibration_dataloader(config, tokenizer)
+
+    # Parallel calibration (all layers at once) unless sequential mode is active.
+    calibration_stats: Optional[CalibrationStats] = None
+    if need_calib and not config.sequential_calibration:
+        assert calib_loader is not None
         calibration_stats = run_calibration(
             model=model,
             dataloader=calib_loader,
             device=config.device,
-            collect_grads=(config.prune_method in METHODS_NEED_GRADIENTS),
+            collect_grads=need_grads,
+            collect_gram=need_gram,
+            collect_act_grads=need_act_grads,
+            collect_block_influence=True,
             autocast_dtype=model.dtype if config.device == "cuda" else None,
         )
 
@@ -261,11 +280,66 @@ def update_model(
         energy_info = analyze_layer_energy(resolved_mlp)
         pre_energy_by_layer.append(energy_info)
 
+        # In sequential mode, collect calibration stats for THIS layer only,
+        # observing already-pruned & reconstructed outputs from layers 0..idx-1.
+        layer_stats = None
+        layer_bi = None
+        if need_calib and config.sequential_calibration:
+            assert calib_loader is not None
+            seq_stats = run_calibration(
+                model=model,
+                dataloader=calib_loader,
+                device=config.device,
+                collect_grads=need_grads,
+                collect_gram=need_gram,
+                collect_act_grads=need_act_grads,
+                collect_block_influence=True,
+                layer_indices=[idx],
+                stop_after_layer=idx,
+                autocast_dtype=model.dtype if config.device == "cuda" else None,
+                show_progress=False,
+            )
+            layer_stats = seq_stats.layers.get(idx)
+            layer_bi = seq_stats.block_influence.get(idx)
+        elif calibration_stats is not None:
+            layer_stats = calibration_stats.layers.get(idx)
+            layer_bi = calibration_stats.block_influence.get(idx)
+
         activations = None
         gradients = None
         if config.prune_method == PruneMethod.MK_PRUNE_ADJUSTED_2_WITH_GRADIENTS:
             assert hooks is not None
             activations, gradients = hooks.get_layer_statistics(f"layer_{idx}")
+
+        base_gate = base_gate_weights[idx] if base_gate_weights else None
+        base_up = base_up_weights[idx] if base_up_weights else None
+        base_down = base_down_weights[idx] if base_down_weights else None
+
+        if base_up is not None and base_down is not None:
+            sft_shift = relative_layer_sft_shift(
+                [
+                    w
+                    for w in (
+                        resolved_mlp.get_gate_weight(),
+                        resolved_mlp.get_up_weight(),
+                        resolved_mlp.get_down_weight(),
+                    )
+                    if w is not None
+                ],
+                [
+                    b
+                    for b in (
+                        base_gate if resolved_mlp.get_gate_weight() is not None else None,
+                        base_up,
+                        base_down,
+                    )
+                    if b is not None
+                ],
+            )
+            bi_msg = f", block_influence={layer_bi:.4f}" if layer_bi is not None else ""
+            logger.info(f"Layer {idx} diagnostics: sft_rel_shift={sft_shift:.4f}{bi_msg}")
+        elif layer_bi is not None:
+            logger.info(f"Layer {idx} diagnostics: block_influence={layer_bi:.4f}")
 
         precomputed_importance = None
         if config.prune_method in METHODS_VIA_SCORERS:
@@ -274,14 +348,6 @@ def update_model(
                 raise ValueError(
                     f"No registered scorer for method '{config.prune_method}'."
                 )
-            layer_stats = (
-                calibration_stats.layers.get(idx)
-                if calibration_stats is not None
-                else None
-            )
-            base_gate = base_gate_weights[idx] if base_gate_weights else None
-            base_up = base_up_weights[idx] if base_up_weights else None
-            base_down = base_down_weights[idx] if base_down_weights else None
             precomputed_importance = spec.fn(
                 mlp=resolved_mlp,
                 parameters=config.parameters,
@@ -290,7 +356,28 @@ def update_model(
                 base_gate=base_gate,
                 base_up=base_up,
                 base_down=base_down,
+                sft_delta_beta=config.sft_delta_beta,
+                ridge_damping=config.ridge_damping,
             )
+
+        reconstruct_fn = None
+        if (
+            config.use_ridge_reconstruction
+            and layer_stats is not None
+            and "down_proj" in layer_stats
+            and layer_stats["down_proj"].input_gram is not None
+        ):
+            layer_gram = layer_stats["down_proj"].input_gram
+            damping = config.ridge_damping
+
+            def reconstruct_fn(down_w, keep_idx, rem_idx, _g=layer_gram, _d=damping):
+                return reconstruct_down_proj_ridge(
+                    down_weight=down_w,
+                    gram=_g,
+                    keep_indices=keep_idx,
+                    remove_indices=rem_idx,
+                    damping=_d,
+                )
 
         scale_batches = (
             len(config.training.train_dataset) / config.training.train_batch_size
@@ -318,7 +405,12 @@ def update_model(
             ),
             parameters=config.parameters,
             precomputed_importance=precomputed_importance,
+            reconstruct_down_fn=reconstruct_fn,
         )
+
+        # Free this layer's Gram matrix immediately after reconstruction.
+        if layer_stats is not None and "down_proj" in layer_stats:
+            layer_stats["down_proj"].input_gram = None
 
         if config.use_layer_norm_tweaks:
             orig_sum = sum(

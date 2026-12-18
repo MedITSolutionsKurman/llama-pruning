@@ -102,8 +102,10 @@ if __name__ == "__main__":
         help=(
             'Pruning method. Legacy: "mk_prune" (mk), "mk_prune_adjusted" (mka), '
             '"mk_prune_adjusted_2" (mka2), "mk_prune_adjusted_2_with_gradients" (mka2g). '
-            'Data-aware: "magnitude_l2" (mag), "wanda" (wd), "taylor" (tl), '
-            '"wanda_taylor" (wt). Wanda/Taylor require a calibration dataset. '
+            'Data-aware: "magnitude_l2" (mag), "wanda" (wd), "swiglu_output" (out/flap), '
+            '"obs", "taylor" (tl), "taylor_act" (tla), "wanda_taylor" (wt). '
+            'Base-vs-final: "sft_delta" (sft), "sft_delta_magnitude" (sdfm), '
+            '"sft_movement" (sftm), "sft_wanda" (swd), "sft_obs" (sobs). '
             '(default: mk_prune)'
         ),
     )
@@ -322,8 +324,32 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help="Path or HF id of the *base* (pre-SFT) model for sft_delta / "
-             "sft_delta_magnitude pruning methods. The --model_name is the "
-             "post-trained (final) model.",
+             "sft_movement / sft_wanda / sft_obs pruning methods. "
+             "The --model_name is the post-trained (final) model.",
+    )
+    parser.add_argument(
+        "--use_ridge_reconstruction",
+        action="store_true",
+        default=False,
+        help="Apply closed-form Ridge compensation to down_proj using calibration Gram matrix G = Z^T Z.",
+    )
+    parser.add_argument(
+        "--ridge_damping",
+        type=float,
+        default=1e-2,
+        help="Relative Ridge damping factor scaled by mean diag(G_KK). (default: 1e-2)",
+    )
+    parser.add_argument(
+        "--sequential_calibration",
+        action="store_true",
+        default=False,
+        help="Calibrate, prune, and reconstruct layer-by-layer so each layer observes pruned upstream outputs.",
+    )
+    parser.add_argument(
+        "--sft_delta_beta",
+        type=float,
+        default=0.5,
+        help="Balance between foundational score (1-beta) and SFT-delta score (beta) in hybrid scorers. (default: 0.5)",
     )
 
     args = parser.parse_args()
@@ -392,6 +418,10 @@ if __name__ == "__main__":
             load_in_8bit=args.load_in_8bit,
             seed=args.seed,
             base_model_path=args.base_model_path,
+            use_ridge_reconstruction=args.use_ridge_reconstruction,
+            ridge_damping=args.ridge_damping,
+            sequential_calibration=args.sequential_calibration,
+            sft_delta_beta=args.sft_delta_beta,
         )
     else:
         # Load the configuration from the file.

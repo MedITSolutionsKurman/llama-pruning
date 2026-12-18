@@ -61,9 +61,18 @@ class PruneConfig:
     load_in_4bit: bool = False
     load_in_8bit: bool = False
     seed: int = 42
-    # Path to the *base* (pre-SFT) model for sft_delta / sft_delta_magnitude.
+    # Path to the *base* (pre-SFT) model for sft_delta / sft_movement / sft_obs.
     # The current model_name is treated as the post-trained (final) model.
     base_model_path: Optional[str] = None
+    # Closed-form Ridge compensation for down_proj using Gram matrix G = Z^T Z.
+    use_ridge_reconstruction: bool = False
+    ridge_damping: float = 1e-2
+    # Layer-by-layer sequential calibration so each layer calibrates on already
+    # pruned upstream outputs and holds only one Gram matrix in memory at a time.
+    sequential_calibration: bool = False
+    # Balance between foundational score (1 - beta) and SFT-delta score (beta)
+    # in hybrid scorers (sft_obs, sft_wanda, sft_delta_magnitude).
+    sft_delta_beta: float = 0.5
 
     def __post_init__(self):
         # Resolve aliases (mk, mka, mka2, mka2g, wd, tl, ...) to canonical names.
@@ -82,18 +91,23 @@ class PruneConfig:
                     "train_dataset with `conversations` column is required for this method if use_chat_template is True. `text` column is required otherwise."
                 )
 
-        # New data-aware methods require either a calibration_dataset or fall
-        # back to the training dataset.
-        if self.prune_method in METHODS_NEED_CALIBRATION:
+        # Data-aware methods (or Ridge reconstruction) require a calibration_dataset
+        # or fall back to the training dataset.
+        if self.prune_method in METHODS_NEED_CALIBRATION or self.use_ridge_reconstruction:
             has_calib = self.calibration_dataset is not None
             has_train = (
                 self.training is not None and self.training.train_dataset is not None
             )
             if not (has_calib or has_train):
                 raise ValueError(
-                    f"Pruning method '{self.prune_method}' requires a "
-                    "calibration_dataset (or a training dataset to reuse for calibration)."
+                    f"Pruning method '{self.prune_method}' (ridge={self.use_ridge_reconstruction}) "
+                    "requires a calibration_dataset (or a training dataset to reuse for calibration)."
                 )
+
+        if self.ridge_damping <= 0:
+            raise ValueError("ridge_damping must be greater than 0.")
+        if not (0.0 <= self.sft_delta_beta <= 1.0):
+            raise ValueError("sft_delta_beta must be between 0 and 1.")
 
         # SFT-delta methods require a base model path.
         if self.prune_method in METHODS_NEED_BASE_MODEL:

@@ -1,32 +1,50 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.calibration.stats import CalibrationStats, ProjStats
 from src.model.locate import find_decoder
 from src.model.module_spec import MLPArchitecture, ModuleSpecResolver, ResolvedMLP
 
 
+class StopAfterLayerException(Exception):
+    """Internal control-flow signal to abort forward pass once target layer finishes."""
+
+
 class CalibrationHooks:
-    """Captures padding-masked activation statistics (and optionally gradients)
-    for every resolved MLP projection across all supported MLP topologies.
+    """Captures padding-masked activation statistics, optional down_proj Gram
+    matrices (Z^T Z), optional weight or 1D activation-Taylor gradients, and
+    per-layer Block Influence diagnostics.
     """
 
     def __init__(
         self,
         collect_grads: bool = False,
+        collect_gram: bool = False,
+        collect_act_grads: bool = False,
+        collect_block_influence: bool = False,
+        layer_indices: Optional[Sequence[int]] = None,
+        stop_after_layer: Optional[int] = None,
         resolver: Optional[ModuleSpecResolver] = None,
     ):
         self.collect_grads = collect_grads
+        self.collect_gram = collect_gram
+        self.collect_act_grads = collect_act_grads
+        self.collect_block_influence = collect_block_influence
+        self.layer_indices = set(layer_indices) if layer_indices is not None else None
+        self.stop_after_layer = stop_after_layer
         self.resolver = resolver or ModuleSpecResolver()
+
         self.stats = CalibrationStats()
         self._handles: List[torch.utils.hooks.RemovableHandle] = []
         self._resolved_layers: Dict[int, ResolvedMLP] = {}
         self._current_mask: Optional[torch.Tensor] = None
+        self._bi_cos_sum: Dict[int, float] = {}
+        self._bi_count: Dict[int, int] = {}
 
     def set_attention_mask(self, mask: Optional[torch.Tensor]) -> None:
-        """Set the current batch's attention_mask so pad tokens are excluded."""
         self._current_mask = mask
 
     def register(self, model: nn.Module) -> None:
@@ -35,6 +53,9 @@ class CalibrationHooks:
             self.resolver = ModuleSpecResolver(decoder.mlp_spec)
 
         for layer_idx, layer in enumerate(decoder.layers):
+            if self.layer_indices is not None and layer_idx not in self.layer_indices:
+                continue
+
             resolved = self.resolver.resolve_mlp(layer)
             self._resolved_layers[layer_idx] = resolved
             self.stats.layers.setdefault(layer_idx, {})
@@ -49,7 +70,7 @@ class CalibrationHooks:
                     self._init_proj_stat(layer_idx, key, mod.in_features)
                     self._handles.append(
                         mod.register_forward_pre_hook(
-                            self._make_pre_hook(layer_idx, (key,))
+                            self._make_pre_hook(layer_idx, (key,), is_down=(key == "down_proj"))
                         )
                     )
             elif resolved.architecture == MLPArchitecture.GATED_FUSED:
@@ -59,12 +80,12 @@ class CalibrationHooks:
                 self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features)
                 self._handles.append(
                     resolved.gate_up_proj.register_forward_pre_hook(
-                        self._make_pre_hook(layer_idx, ("gate_proj", "up_proj"))
+                        self._make_pre_hook(layer_idx, ("gate_proj", "up_proj"), is_down=False)
                     )
                 )
                 self._handles.append(
                     resolved.down_proj.register_forward_pre_hook(
-                        self._make_pre_hook(layer_idx, ("down_proj",))
+                        self._make_pre_hook(layer_idx, ("down_proj",), is_down=True)
                     )
                 )
             else:
@@ -73,24 +94,45 @@ class CalibrationHooks:
                 self._init_proj_stat(layer_idx, "down_proj", resolved.down_proj.in_features)
                 self._handles.append(
                     resolved.up_proj.register_forward_pre_hook(
-                        self._make_pre_hook(layer_idx, ("up_proj",))
+                        self._make_pre_hook(layer_idx, ("up_proj",), is_down=False)
                     )
                 )
                 self._handles.append(
                     resolved.down_proj.register_forward_pre_hook(
-                        self._make_pre_hook(layer_idx, ("down_proj",))
+                        self._make_pre_hook(layer_idx, ("down_proj",), is_down=True)
                     )
                 )
 
+            if self.collect_block_influence:
+                self._bi_cos_sum[layer_idx] = 0.0
+                self._bi_count[layer_idx] = 0
+                self._handles.append(
+                    layer.register_forward_hook(self._make_bi_hook(layer_idx))
+                )
+
+            if self.stop_after_layer is not None and layer_idx == self.stop_after_layer:
+                self._handles.append(layer.register_forward_hook(self._stop_hook))
+
     def _init_proj_stat(self, layer_idx: int, proj_key: str, in_features: int) -> None:
+        gram = None
+        act_grad = None
+        if proj_key == "down_proj":
+            if self.collect_gram:
+                gram = torch.zeros(
+                    (in_features, in_features), dtype=torch.float32, device="cpu"
+                )
+            if self.collect_act_grads:
+                act_grad = torch.zeros(in_features, dtype=torch.float32, device="cpu")
+
         self.stats.layers[layer_idx][proj_key] = ProjStats(
             input_col_sq_sum=torch.zeros(in_features, dtype=torch.float32, device="cpu"),
             n_tokens=0,
             weight_grad_sq_sum=None,
+            input_gram=gram,
+            act_grad_abs_sum=act_grad,
         )
 
     def _select_valid_tokens(self, x: torch.Tensor) -> torch.Tensor:
-        """Flatten batch/seq dims and exclude padded positions using attention_mask."""
         if x.dim() == 3 and self._current_mask is not None:
             mask = self._current_mask
             if mask.shape[:2] == x.shape[:2]:
@@ -100,26 +142,87 @@ class CalibrationHooks:
             return x.reshape(-1, x.size(-1))
         return x
 
-    def _make_pre_hook(self, layer_idx: int, proj_keys: tuple):
+    def _make_pre_hook(self, layer_idx: int, proj_keys: tuple, is_down: bool):
         def pre_hook(module: nn.Linear, inputs):
             x = inputs[0]
             if x is None:
                 return
             with torch.no_grad():
                 flat = self._select_valid_tokens(x.detach())
-                if flat.numel() == 0:
-                    return
-                col_sq = flat.float().pow(2).sum(dim=0).cpu()
-                n_tok = flat.size(0)
-                for proj_key in proj_keys:
-                    s = self.stats.layers[layer_idx][proj_key]
-                    s.input_col_sq_sum += col_sq
-                    s.n_tokens += n_tok
+                if flat.numel() > 0:
+                    flat_f = flat.float()
+                    col_sq = flat_f.pow(2).sum(dim=0).cpu()
+                    n_tok = flat_f.size(0)
+                    for proj_key in proj_keys:
+                        s = self.stats.layers[layer_idx][proj_key]
+                        s.input_col_sq_sum += col_sq
+                        s.n_tokens += n_tok
+                    if is_down and self.collect_gram:
+                        s_down = self.stats.layers[layer_idx]["down_proj"]
+                        assert s_down.input_gram is not None
+                        gram_batch = (flat_f.t() @ flat_f).cpu()
+                        s_down.input_gram += gram_batch
+
+            if is_down and self.collect_act_grads and x.requires_grad:
+                mask_snapshot = self._current_mask
+                x_detached = x.detach()
+
+                def _grad_cb(grad: torch.Tensor) -> None:
+                    with torch.no_grad():
+                        if (
+                            x_detached.dim() == 3
+                            and mask_snapshot is not None
+                            and mask_snapshot.shape[:2] == x_detached.shape[:2]
+                        ):
+                            valid = mask_snapshot.to(device=grad.device).bool()
+                            z_val = x_detached[valid].float()
+                            g_val = grad.detach()[valid].float()
+                        else:
+                            z_val = x_detached.reshape(-1, x_detached.size(-1)).float()
+                            g_val = grad.detach().reshape(-1, grad.size(-1)).float()
+                        if z_val.numel() == 0:
+                            return
+                        s_down = self.stats.layers[layer_idx]["down_proj"]
+                        assert s_down.act_grad_abs_sum is not None
+                        s_down.act_grad_abs_sum += (z_val * g_val).abs().sum(dim=0).cpu()
+
+                x.register_hook(_grad_cb)
 
         return pre_hook
 
+    def _make_bi_hook(self, layer_idx: int):
+        def bi_hook(module: nn.Module, inputs, output):
+            if not inputs or inputs[0] is None:
+                return
+            h_in = inputs[0]
+            h_out = output[0] if isinstance(output, tuple) else output
+            if not isinstance(h_in, torch.Tensor) or not isinstance(h_out, torch.Tensor):
+                return
+            if h_in.shape != h_out.shape:
+                return
+            with torch.no_grad():
+                v_in = self._select_valid_tokens(h_in.detach()).float()
+                v_out = self._select_valid_tokens(h_out.detach()).float()
+                if v_in.numel() == 0:
+                    return
+                cos = F.cosine_similarity(v_in, v_out, dim=-1)
+                self._bi_cos_sum[layer_idx] += float(cos.sum().item())
+                self._bi_count[layer_idx] += int(cos.numel())
+
+        return bi_hook
+
+    @staticmethod
+    def _stop_hook(module: nn.Module, inputs, output):
+        raise StopAfterLayerException()
+
+    def finalize_block_influence(self) -> None:
+        for layer_idx, count in self._bi_count.items():
+            if count > 0:
+                self.stats.block_influence[layer_idx] = 1.0 - (
+                    self._bi_cos_sum[layer_idx] / count
+                )
+
     def accumulate_grads(self, model: nn.Module) -> None:
-        """Accumulate W.grad**2 into stats after loss.backward()."""
         if not self.collect_grads:
             return
         for layer_idx, resolved in self._resolved_layers.items():
@@ -158,6 +261,7 @@ class CalibrationHooks:
                         s.weight_grad_sq_sum += g_sq
 
     def remove(self) -> None:
+        self.finalize_block_influence()
         for h in self._handles:
             h.remove()
         self._handles.clear()
